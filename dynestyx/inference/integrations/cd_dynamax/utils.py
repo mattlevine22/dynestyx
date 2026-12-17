@@ -442,6 +442,11 @@ def dsx_to_cd_dynamax(
                 "emission_distribution": _as_emission_distribution(obs),
             }
         else:
+            if callable(obs.R):
+                raise TypeError(
+                    "Continuous-time cd_dynamax Gaussian filters require constant R. "
+                    "Use ContinuousTimeDPFConfig for callable observation covariance."
+                )
             model_params = {
                 **shared_params,
                 "initial_mean": initial_mean,
@@ -527,6 +532,12 @@ def gaussian_to_nlgssm_params(dynamics: DynamicalModel) -> ParamsNLGSSM:
             "cd_dynamax discrete EKF/UKF requires array-valued process covariance. "
             "Received callable state_evolution.cov. Use a fixed covariance matrix, "
             "or choose a backend that supports callable covariances."
+        )
+
+    if isinstance(obs, GaussianObservation) and callable(obs.R):
+        raise TypeError(
+            "cd_dynamax discrete EKF/UKF requires constant R. "
+            "Use EnKFConfig with Cuthbert for callable observation covariance."
         )
 
     if isinstance(evo, GaussianStateEvolution) or isinstance(obs, GaussianObservation):

@@ -322,10 +322,11 @@ class EnKFConfig(EnKFBaseConfig):
     state dimensions. Cheaper per-step than the particle filter, but assumes
     observations are approximately Gaussian given the ensemble.
 
-    The observation noise covariance must be **state-independent** (it may
-    still depend on time or controls). Using a state-dependent scale with the
-    cuthbert backend raises a `ValueError`; if you need heteroscedastic noise,
-    use `PFConfig` instead.
+    A Gaussian observation callable can depend on the state, current
+    control and observation time. The Cuthbert EnKF uses the forecast
+    ensemble average of the conditional noise covariances,
+    $\bar R_t = N^{-1}\sum_i R(x_t^{(i)}, u_t, t)$, for the update
+    and Gaussian predictive likelihood.
 
     The primary tuning knob is `n_particles`, with more particles providing
     more accurate results at the cost of higher compute.
@@ -344,7 +345,20 @@ class EnKFConfig(EnKFBaseConfig):
             further bias.
         perturb_measurements (bool | None): Add noise to observations before
             the ensemble update (stochastic EnKF). Set `False` for the
-            square-root variant. `None` defers to the backend default.
+            deterministic update. `None` defers to the backend default.
+        observation_noise_type: Representation passed to Cuthbert. Choose
+            `"covariance"` for variances or covariance matrices and
+            `"cholesky"` for standard deviations or Cholesky factors.
+            The default `"auto"` keeps the existing per-step factor for
+            `LinearGaussianObservation` and constant `GaussianObservation.R`.
+            Callable `GaussianObservation.R` supplies covariances directly.
+            For Gaussian distribution callables, `"auto"` requests factors
+            for member-specific stochastic draws and covariances otherwise.
+            This choice leaves the observation model and update rule unchanged.
+        member_specific_perturbations (bool): For stochastic updates, use
+            each member's conditional observation covariance for its noise
+            draw. Defaults to `False` to share the mean covariance for efficiency.
+            Both modes use the same gain and predictive likelihood at a given forecast.
         inflation_delta (float | None): Scale deviations from the ensemble mean by
             \(1 + \delta\) after propagation, before scoring and updating.
             Defaults to `0.05`. `None` disables inflation.
@@ -386,20 +400,18 @@ class EnKFConfig(EnKFBaseConfig):
         where \(u_t\) is the control input at time \(t\) and \(t_t\) is the time of the transition,
         and \(\epsilon_t^{(i)} \sim \mathcal{N}(0, Q)\) is the process noise.
 
-        Each ensemble member is then updated using observations:
+        With $h_i = h(\hat x_t^{(i)}, u_t, t)$, the ensemble gain and update are
 
         $$
-            x_t^{(i)} = \hat{x}_t^{(i)} + \hat{K}_t^{(i)} \left(y_t - h(x_t^{(i)}, u_t, t_t)\right),
+            K_t = C_{xh}(C_{hh} + \bar R_t)^{-1}, \qquad
+            x_t^{(i)} = \hat x_t^{(i)} + K_t(y_t + \eta_i - h_i).
         $$
 
-        where $\hat{K}_t^{(i)}$ is the Kalman gain for the \(i\)-th ensemble member, computed as
-
-        $$
-            \hat{K}_t^{(i)} = \hat{P}_t^{(i)} H^\top (H \hat{P}_t^{(i)} H^\top + R)^{-1},
-        $$
-
-        where $\hat{P}_t^{(i)}$ is the empirical covariance of the particles, and $R$ is the
-        covariance of the observation model.
+        Here $C_{xh}$ and $C_{hh}$ are sample covariances of forecast states
+        and predicted observations. The stochastic update draws independent
+        $\eta_i \sim \mathcal N(0, \bar R_t)$ by default, or
+        $\eta_i \sim \mathcal N(0, R(\hat x_t^{(i)},u_t,t))$ with
+        `member_specific_perturbations=True`. The deterministic update uses $\eta_i = 0$.
 
         The resulting estimator is known to be biased for non-linear observations, but is often rather
         robust in practice to moderate nonlinearities. It is particualrly effective for high-dimensional
@@ -417,6 +429,15 @@ class EnKFConfig(EnKFBaseConfig):
     """
 
     filter_source: CuthbertOnlyFilterSource = "cuthbert"
+    member_specific_perturbations: bool = False
+    observation_noise_type: Literal["auto", "cholesky", "covariance"] = "auto"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.observation_noise_type not in ("auto", "cholesky", "covariance"):
+            raise ValueError(
+                "observation_noise_type must be 'auto', 'cholesky' or 'covariance'."
+            )
 
 
 @dataclasses.dataclass(frozen=True)

@@ -17,7 +17,7 @@ from cuthbertlib.resampling import (
     systematic,
 )
 from jax.experimental import sparse as jax_sparse
-from jaxtyping import Array, Bool, Float, PRNGKeyArray, Real
+from jaxtyping import Array, Bool, PRNGKeyArray, Real
 
 from dynestyx.configs.filters import (
     BaseFilterConfig,
@@ -44,7 +44,7 @@ from dynestyx.models import (
     LinearGaussianObservation,
     LinearGaussianStateEvolution,
 )
-from dynestyx.models.covariances import covariance_matrix
+from dynestyx.models.covariances import Covariance, covariance_matrix
 
 
 class CuthbertInputs(NamedTuple):
@@ -72,76 +72,20 @@ class CuthbertInputs(NamedTuple):
     is_first_step: Bool[Array, " cuthbert_time"] | Bool[Array, ""]
 
 
-def _extract_gaussian_chol(
-    d: dist.Distribution, obs_dim: int
-) -> Float[Array, "observation_dim observation_dim"]:
-    """Extract a Cholesky factor of the covariance from a Gaussian distribution."""
+def _gaussian_observation_noise(d: dist.Distribution, *, as_factor: bool) -> Array:
+    """Read a Gaussian's noise in the representation selected for the filter."""
     if isinstance(d, dist.MultivariateNormal):
-        return jnp.asarray(d.scale_tril)
-    if isinstance(d, dist.Independent) and isinstance(d.base_dist, dist.Normal):
-        scale = jnp.atleast_1d(jnp.asarray(d.base_dist.scale))
-    elif isinstance(d, dist.Normal):
-        scale = jnp.atleast_1d(jnp.asarray(d.scale))
-    else:
-        raise TypeError(
-            "cuthbert EnKF requires Gaussian observation distributions. "
-            "Expected LinearGaussianObservation, GaussianObservation, or a "
-            "callable returning Normal, Independent(Normal), or "
-            f"MultivariateNormal; got {type(d).__name__}."
-        )
-    if scale.size == 1 and obs_dim > 1:
-        scale = jnp.full((obs_dim,), scale[0])
-    return jnp.diag(scale)
-
-
-def _check_state_independent_noise(
-    chol_R_at_x0: Float[Array, "observation_dim observation_dim"],
-    probe_dist_at_x1: dist.Distribution,
-    obs_dim: int,
-) -> None:
-    """Raise if the observation noise covariance varies with state."""
-    chol_R_at_x1 = _extract_gaussian_chol(probe_dist_at_x1, obs_dim)
-    try:
-        equal = bool(
-            jnp.asarray(chol_R_at_x0).shape == jnp.asarray(chol_R_at_x1).shape
-            and jnp.allclose(chol_R_at_x0, chol_R_at_x1)
-        )
-    except jax.errors.TracerBoolConversionError:
-        return
-    if not equal:
-        raise ValueError(
-            "cuthbert EnKF requires state-independent observation noise, but "
-            "the observation scale changes with the latent state (heteroscedastic "
-            "noise). The EnKF API resolves chol_R once per step before the "
-            "ensemble update, so a state-dependent scale cannot be honoured. "
-            "Either make the noise depend only on time/controls, or use a "
-            "particle filter (PFConfig)."
-        )
-
-
-def _probe_state_independent_observation_noise(
-    obs_model, *, state_dim: int, obs_dim: int
-) -> None:
-    """Probe custom observation callables for state-dependent noise."""
-    probe_u = jnp.zeros(())
-    probe_t = jnp.zeros(())
-    try:
-        probe_d0: dist.Distribution | None = obs_model(
-            jnp.zeros((state_dim,)), probe_u, probe_t
-        )
-        probe_d1: dist.Distribution | None = obs_model(
-            jnp.ones((state_dim,)), probe_u, probe_t
-        )
-    except Exception:
-        warnings.warn(
-            "Failed to probe observation model for state-independent noise check. "
-            "Please ensure the observation model is state-independent."
-        )
-        return
-
-    if probe_d0 is not None and probe_d1 is not None:
-        chol0 = _extract_gaussian_chol(probe_d0, obs_dim)
-        _check_state_independent_noise(chol0, probe_d1, obs_dim)
+        return d.scale_tril if as_factor else d.covariance_matrix
+    if isinstance(d, dist.Independent):
+        d = d.base_dist
+    if isinstance(d, dist.Normal):
+        return jnp.atleast_1d(d.scale if as_factor else d.variance)
+    raise TypeError(
+        "cuthbert EnKF requires Gaussian observation distributions. "
+        "Expected LinearGaussianObservation, GaussianObservation, or a "
+        "callable returning Normal, Independent(Normal), or "
+        f"MultivariateNormal; got {type(d).__name__}."
+    )
 
 
 def _config_to_filter_kwargs(config: BaseFilterConfig) -> dict:
@@ -170,6 +114,8 @@ def _config_to_filter_kwargs(config: BaseFilterConfig) -> dict:
             )
         kwargs["n_particles"] = config.n_particles
         kwargs["ensemble_subspace"] = config.ensemble_subspace
+        kwargs["member_specific_perturbations"] = config.member_specific_perturbations
+        kwargs["observation_noise_type"] = config.observation_noise_type
         kwargs["inflation"] = (
             config.inflation_delta if config.inflation_delta is not None else 0.0
         )
@@ -640,12 +586,38 @@ def _cuthbert_filter_enkf(dynamics: DynamicalModel, filter_kwargs: dict | None =
     if filter_kwargs is None:
         filter_kwargs = {}
 
-    state_dim = dynamics.state_dim
     obs_dim = dynamics.observation_dim
 
     localization_kwargs = {}
     resolved_localization = filter_kwargs.get("_resolved_enkf_localization")
     n_particles = int(filter_kwargs.get("n_particles", 30))
+    perturbed_obs = bool(filter_kwargs.get("perturbed_obs", True))
+    member_specific = bool(filter_kwargs.get("member_specific_perturbations", False))
+    obs_model = dynamics.observation_model
+    noise_type = filter_kwargs.get("observation_noise_type", "auto")
+    if noise_type == "auto":
+        if isinstance(obs_model, LinearGaussianObservation):
+            noise_type = "cholesky"
+        elif isinstance(obs_model, GaussianObservation):
+            noise_type = "covariance" if callable(obs_model.R) else "cholesky"
+        else:
+            noise_type = (
+                "cholesky" if perturbed_obs and member_specific else "covariance"
+            )
+    as_factor = noise_type == "cholesky"
+
+    def noise_from_covariance(covariance: Array | Covariance) -> Array:
+        value = (
+            covariance.value
+            if isinstance(covariance, Covariance)
+            else jnp.asarray(covariance)
+        )
+        if not as_factor:
+            return value
+        if value.ndim < 2:
+            return jnp.sqrt(value)
+        return jnp.linalg.cholesky(value)
+
     ensemble_subspace = filter_kwargs.get("ensemble_subspace")
     if ensemble_subspace is None:
         ensemble_subspace = n_particles < obs_dim and resolved_localization is None
@@ -658,12 +630,6 @@ def _cuthbert_filter_enkf(dynamics: DynamicalModel, filter_kwargs: dict | None =
             localization_kwargs["construct_chol_innovation_covariance"] = (
                 resolved_localization.construct_chol_innovation_covariance
             )
-
-    obs_model = dynamics.observation_model
-    if not isinstance(obs_model, LinearGaussianObservation | GaussianObservation):
-        _probe_state_independent_observation_noise(
-            obs_model, state_dim=state_dim, obs_dim=obs_dim
-        )
 
     def init_sample(key):
         return jnp.atleast_1d(jnp.asarray(dynamics.initial_condition.sample(key)))
@@ -682,7 +648,6 @@ def _cuthbert_filter_enkf(dynamics: DynamicalModel, filter_kwargs: dict | None =
         return dynamics_fn
 
     def get_observations(mi: CuthbertInputs):
-        obs_model = dynamics.observation_model
         y = jnp.atleast_1d(jnp.asarray(mi.y))
 
         if isinstance(obs_model, LinearGaussianObservation):
@@ -690,7 +655,7 @@ def _cuthbert_filter_enkf(dynamics: DynamicalModel, filter_kwargs: dict | None =
 
             H = obs_params.H
 
-            chol_R = jnp.linalg.cholesky(jnp.atleast_2d(jnp.asarray(obs_params.R)))
+            noise = noise_from_covariance(jnp.atleast_2d(jnp.asarray(obs_params.R)))
             bias = (
                 jnp.zeros((obs_dim,), dtype=y.dtype)
                 if obs_params.bias is None
@@ -704,42 +669,36 @@ def _cuthbert_filter_enkf(dynamics: DynamicalModel, filter_kwargs: dict | None =
                     loc = loc + D @ jnp.atleast_1d(jnp.asarray(mi.u))
                 return jnp.atleast_1d(jnp.asarray(loc))
 
-            return observation_fn, chol_R, y
+            return observation_fn, noise, y
         elif isinstance(obs_model, GaussianObservation):
-            chol_R = jnp.linalg.cholesky(
-                jnp.atleast_2d(covariance_matrix(obs_model.R, obs_dim))
-            )
 
             def observation_fn(x):
                 return jnp.atleast_1d(jnp.asarray(obs_model.h(x, mi.u, mi.time)))
 
-            return observation_fn, chol_R, y
+            R = obs_model.R
+            if callable(R):
+
+                def noise_fn(x):
+                    return noise_from_covariance(
+                        obs_model.covariance_at(x, mi.u, mi.time)
+                    )
+
+                return observation_fn, noise_fn, y
+
+            noise = noise_from_covariance(jnp.atleast_2d(covariance_matrix(R, obs_dim)))
+            return observation_fn, noise, y
         else:
-            probe_x0 = jnp.zeros((state_dim,), dtype=y.dtype)
-            probe_x1 = jnp.ones((state_dim,), dtype=y.dtype)
-            probe_dist = obs_model(probe_x0, mi.u, mi.time)
-            chol_R = _extract_gaussian_chol(probe_dist, obs_dim)
-            _check_state_independent_noise(
-                chol_R, obs_model(probe_x1, mi.u, mi.time), obs_dim
-            )
+
+            def noise_fn(x):
+                return _gaussian_observation_noise(
+                    obs_model(x, mi.u, mi.time),
+                    as_factor=as_factor,
+                )
 
             def observation_fn(x):
-                edist = obs_model(x, mi.u, mi.time)
-                if not (
-                    isinstance(edist, dist.MultivariateNormal | dist.Normal)
-                    or (
-                        isinstance(edist, dist.Independent)
-                        and isinstance(edist.base_dist, dist.Normal)
-                    )
-                ):
-                    raise TypeError(
-                        "cuthbert EnKF observation callable must keep returning "
-                        "Gaussian distributions; got "
-                        f"{type(edist).__name__}."
-                    )
-                return jnp.atleast_1d(jnp.asarray(edist.mean))
+                return jnp.atleast_1d(jnp.asarray(obs_model(x, mi.u, mi.time).mean))
 
-            return observation_fn, chol_R, y
+            return observation_fn, noise_fn, y
 
     return ensemble_kalman_filter.build_filter(
         init_sample=init_sample,  # type: ignore
@@ -748,7 +707,9 @@ def _cuthbert_filter_enkf(dynamics: DynamicalModel, filter_kwargs: dict | None =
         n_particles=n_particles,
         ensemble_subspace=bool(ensemble_subspace),
         inflation=filter_kwargs.get("inflation", jnp.array(0.0)),
-        perturbed_obs=bool(filter_kwargs.get("perturbed_obs", True)),
+        perturbed_obs=perturbed_obs,
+        member_specific_perturbations=member_specific,
+        observation_noise_type=noise_type,
         store_predicted_ensemble=bool(
             filter_kwargs.get("store_predicted_ensemble", False)
         ),

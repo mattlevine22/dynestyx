@@ -322,26 +322,15 @@ def _extract_single_cuthbert_enkf_prediction_arrays(
     def project_at_time(state_ensemble_t, time_t, control_t):
         def project_member(state):
             observation_dist = dynamics.observation_model(state, control_t, time_t)
-            mean, _ = _gaussian_mean_and_covariance(
+            mean, covariance = _gaussian_mean_and_covariance(
                 observation_dist,
                 observation_dim=dynamics.observation_dim,
             )
-            return mean
+            return mean, jax.lax.pmean(covariance, "members")
 
-        observation_ensemble_t = jax.vmap(project_member)(state_ensemble_t)
-        # Match the state-independent-noise probe used while constructing the
-        # Cuthbert EnKF. In particular, do not let a particular ensemble member
-        # select the observation covariance.
-        probe_dist = dynamics.observation_model(
-            jnp.zeros((dynamics.state_dim,), dtype=state_ensemble_t.dtype),
-            control_t,
-            time_t,
+        return jax.vmap(project_member, axis_name="members", out_axes=(0, None))(
+            state_ensemble_t
         )
-        _, noise_cov_t = _gaussian_mean_and_covariance(
-            probe_dist,
-            observation_dim=dynamics.observation_dim,
-        )
-        return observation_ensemble_t, noise_cov_t
 
     observation_ensemble, noise_cov = jax.vmap(project_at_time)(
         state_ensemble,

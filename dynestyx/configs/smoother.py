@@ -184,9 +184,8 @@ class EnRTSSmootherConfig(EnKFConfig, BaseSmootherConfig):
 
     The EnRTS runs an ensemble Kalman filter forward pass followed by an
     RTS-like backward recursion over the filtered and forecast ensembles. Use
-    this for nonlinear models with Gaussian, state-independent observation
-    noise when an ensemble approximation is preferable to local
-    linearization.
+    this for nonlinear models with Gaussian observations when an ensemble
+    approximation is preferable to local linearization.
 
     The inherited `n_particles`, `inflation_delta`, and
     `perturb_measurements` fields configure the forward EnKF. The cuthbert

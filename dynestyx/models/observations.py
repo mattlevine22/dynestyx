@@ -188,6 +188,19 @@ class LinearGaussianObservation(ObservationModel):
         return dist.MultivariateNormal(loc=loc, covariance_matrix=R)
 
 
+_ObservationCovariance = (
+    Covariance | Float[Array, "*plate observation_dim observation_dim"]
+)
+_ObservationCovarianceFn = Callable[
+    [
+        Real[Array, " state_dim"] | Real[Array, ""],
+        Real[Array, " control_dim"] | Real[Array, ""] | None,
+        float | int | Real[Array, ""],
+    ],
+    _ObservationCovariance,
+]
+
+
 class GaussianObservation(ObservationModel):
     """
     Nonlinear Gaussian observation model.
@@ -195,11 +208,12 @@ class GaussianObservation(ObservationModel):
     Observations are modeled as
 
     $$
-    y_t \\sim \\mathcal{N}(h(x_t, u_t, t), R),
+    y_t \\sim \\mathcal{N}(h(x_t, u_t, t), R(x_t, u_t, t)),
     $$
 
     where $h$ is a user-provided measurement function and $R$ is the
-    observation noise covariance.
+    observation noise covariance. The Cuthbert EnKF supports both constant
+    and callable covariances. CD-Dynamax Gaussian filters require constant R.
     """
 
     h: Callable[
@@ -210,7 +224,7 @@ class GaussianObservation(ObservationModel):
         ],
         Real[Array, " observation_dim"] | Real[Array, ""],
     ]
-    R: Covariance | Float[Array, "*plate observation_dim observation_dim"]
+    R: _ObservationCovariance | _ObservationCovarianceFn
 
     def __init__(
         self,
@@ -222,21 +236,28 @@ class GaussianObservation(ObservationModel):
             ],
             Real[Array, " observation_dim"] | Real[Array, ""],
         ],
-        R: Covariance | Float[Array, "*plate observation_dim observation_dim"],
+        R: _ObservationCovariance | _ObservationCovarianceFn,
     ):
         """
         Args:
             h (Callable[[State, Control, Time], jax.Array]): Measurement
                 function mapping $(x, u, t)$ to the mean observation.
-            R (jax.Array): Observation noise covariance with shape
-                $(d_y, d_y)$.
+            R: An observation covariance matrix of shape $(d_y, d_y)$,
+                a covariance object, or a JAX-traceable function of $(x,u,t)$
+                returning either representation.
         """
         self.h = h
         self.R = R
 
+    def covariance_at(self, x, u, t) -> _ObservationCovariance:
+        """Return the conditional covariance without constructing a distribution."""
+        if callable(self.R):
+            return cast(_ObservationCovarianceFn, self.R)(x, u, t)
+        return self.R
+
     def __call__(self, x, u, t):
         loc = jnp.asarray(self.h(x, u, t))
-        return construct_gaussian(loc, self.R)
+        return construct_gaussian(loc, self.covariance_at(x, u, t))
 
 
 class DeterministicObservation(ObservationModel):
