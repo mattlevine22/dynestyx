@@ -5,6 +5,7 @@ import numpyro
 import numpyro.distributions as dist
 import pytest
 from jax.experimental import sparse as jax_sparse
+from jaxtyping import TypeCheckError
 from numpyro.handlers import seed, trace
 from numpyro.infer import Predictive
 
@@ -497,30 +498,90 @@ def test_cuthbert_enkf_accepts_callable_independent_normal_observation():
     assert all(d.event_shape == (dynamics.state_dim,) for d in filtered_dists)
 
 
-def test_cuthbert_enkf_rejects_state_dependent_observation_noise():
-    obs_times = jnp.arange(start=0.0, stop=4.0, step=1.0)
-    obs_values = jnp.zeros((len(obs_times), 2))
+@pytest.mark.parametrize(
+    "form", ["independent", "multivariate", "gaussian_observation"]
+)
+def test_cuthbert_enkf_noise_uses_forecast_states_current_controls_and_times(
+    form,
+):
+    times = jnp.array([0.0, 0.4, 1.3, 2.0])
+    controls = jnp.array([[0.4], [-0.2], [0.1], [0.8]])
+    values = jnp.array([[0.3], [0.1], [-0.2], [0.5]])
+
+    def scale(x, u, t):
+        return 0.4 + 0.2 * jnp.abs(x) + 0.1 * u + 0.05 * t
+
+    def observation(x, u, t):
+        return dist.Normal(x, scale(x, u, t)).to_event(1)
+
+    model = dsx.GaussianObservation(
+        h=lambda x, u, t: x,
+        R=lambda x, u, t: jnp.diag(scale(x, u, t) ** 2),
+    )
+    observations = {
+        "independent": observation,
+        "multivariate": lambda x, u, t: model(x, u, t),
+        "gaussian_observation": model,
+    }
     dynamics = DynamicalModel(
-        initial_condition=dist.MultivariateNormal(
-            loc=jnp.zeros(2), covariance_matrix=jnp.eye(2)
+        control_dim=1,
+        initial_condition=dist.Normal(jnp.zeros(1), 1.0).to_event(1),
+        state_evolution=lambda x, u, t_now, t_next: dist.Normal(0.9 * x, 0.2).to_event(
+            1
         ),
-        state_evolution=lambda x, u, t_now, t_next: dist.MultivariateNormal(
-            loc=0.9 * x, covariance_matrix=0.1 * jnp.eye(2)
-        ),
-        observation_model=lambda x, u, t: dist.Independent(
-            dist.Normal(loc=x, scale=0.1 + 0.5 * jnp.abs(x)), 1
-        ),
+        observation_model=observations[form],
     )
 
-    with pytest.raises(ValueError, match="state-independent"):
-        with trace(), seed(rng_seed=jr.PRNGKey(1)):
-            run_cuthbert_discrete_filter(
+    def run(member_specific, noise_type="auto"):
+        config = EnKFConfig(
+            observation_noise_type=noise_type,
+            n_particles=16,
+            include_predicted_observations=True,
+            member_specific_perturbations=member_specific,
+        )
+        with Filter(filter_config=config):
+            return dsx.condition(
                 "f",
                 dynamics,
-                EnKFConfig(n_particles=16, filter_source="cuthbert"),
-                key=jr.PRNGKey(2),
-                obs_times=obs_times,
-                obs_values=obs_values,
+                obs_times=times,
+                obs_values=values,
+                ctrl_times=times,
+                ctrl_values=controls,
+            )
+
+    result = run(False)
+    individual = run(True)
+    for noise_type in ("cholesky", "covariance"):
+        explicit = run(False, noise_type)
+        assert jnp.allclose(explicit.ensemble, result.ensemble, atol=1e-6)
+        assert jnp.allclose(explicit.marginal_loglik, result.marginal_loglik)
+    assert jnp.allclose(result.predicted_ensemble[0], individual.predicted_ensemble[0])
+    assert not jnp.allclose(result.ensemble[0], individual.ensemble[0])
+    forecast = result.predicted_ensemble[..., 0]
+    noise = observation(forecast, controls, times[:, None]).variance.mean(axis=1)
+    predictions = result.predicted_observations
+    assert jnp.allclose(predictions.noise_cov[:, 0, 0], noise)
+    expected = dist.MultivariateNormal(predictions.mean, predictions.obs_cov)
+    assert jnp.allclose(result.marginal_loglik, expected.log_prob(values).sum())
+
+
+def test_enkf_rejects_invalid_observation_noise_type():
+    with pytest.raises((ValueError, TypeCheckError), match="observation_noise_type"):
+        EnKFConfig(observation_noise_type="invalid")  # ty: ignore[invalid-argument-type]
+
+
+def test_gaussian_observation_callable_covariance_with_cd_dynamax():
+    dynamics = DynamicalModel(
+        initial_condition=dist.MultivariateNormal(jnp.zeros(1), jnp.eye(1)),
+        state_evolution=LinearGaussianStateEvolution(A=jnp.eye(1), cov=jnp.eye(1)),
+        observation_model=dsx.GaussianObservation(
+            h=lambda x, u, t: x, R=lambda x, u, t: jnp.eye(1) * (1 + x[0] ** 2)
+        ),
+    )
+    with pytest.raises(TypeError, match="requires constant R"):
+        with Filter(filter_config=EKFConfig(filter_source="cd_dynamax")):
+            dsx.condition(
+                "f", dynamics, obs_times=jnp.arange(2.0), obs_values=jnp.zeros((2, 1))
             )
 
 
